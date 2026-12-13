@@ -81,8 +81,13 @@ CONFIG_FILE = app_dir() / "config.json"
 
 DEFAULT_CONFIG = {
     "output_dir": str(Path.home() / "Downloads"),
+    # "orig"(元のまま・再エンコードなし) または 128/192/256/320
     "bitrate": "192",
     "embed_metadata": True,
+    # カバー画像の形: pad(全体表示) / crop(中央切り抜き) / none(加工なし)
+    "cover_shape": "pad",
+    # 切り出し時に埋め込む画像: thumbnail(元のサムネイル) / frame(開始位置の映像)
+    "cover_source": "thumbnail",
 }
 
 
