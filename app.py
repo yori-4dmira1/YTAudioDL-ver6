@@ -11,11 +11,13 @@ yt-dlp を子プロセスとして呼び出し、進捗を標準出力から読�
 
 from __future__ import annotations
 
+import json
 import os
 import queue
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import tkinter as tk
 from pathlib import Path
@@ -24,12 +26,49 @@ from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
 import runtime
 
-BITRATES = ["128", "192", "256", "320"]
 AUDIO_FORMAT = "m4a"  # 固定。Windows標準環境で追加コーデック無しに再生・サムネ表示できる形式。
-# YouTube 側が既に m4a/aac で配信している場合はそれを直接使うことで
-# 音声の再エンコードを避け、変換にかかる時間を大幅に短縮する。
-FORMAT_SELECTOR = "bestaudio[ext=m4a]/bestaudio/best"
+
+# --- 音質 ---
+# YouTube の音声は、AAC(m4a)が約128kbps、opus が約130〜160kbps 程度が上限。
+# 出力が m4a で元も AAC の場合、yt-dlp(ffmpeg)は再エンコードせずコピーするだけなので
+# ビットレートの指定は無視される。数値を選んだときに確実に反映させるため、
+# その場合は opus を元にして AAC へ再エンコードする。
+BITRATE_ORIG = "元のまま（高速）"
+BITRATE_CHOICES = [BITRATE_ORIG, "128", "192", "256", "320"]
+# 元のまま: AAC(m4a)をそのままコピーする(再エンコード無し・速い)。
+FORMAT_SELECTOR_COPY = "bestaudio[ext=m4a]/bestaudio/best"
+# 数値指定: opus を優先して取得し、指定ビットレートの AAC へ変換する。
+FORMAT_SELECTOR_REENCODE = "bestaudio[acodec^=opus]/bestaudio/best"
+# カバー画像用に動画の1コマを取り出すときの映像フォーマット
+VIDEO_FORMAT_SELECTOR = "bestvideo[height<=1080]/bestvideo/best"
 CONCURRENT_FRAGMENTS = "4"
+
+# --- カバー画像の形 ---
+# 16:9 の画像をそのまま埋め込むと、スマホの再生画面(正方形表示)で中央が拡大されて
+# 引き伸ばされ、荒く見える。事前に正方形へ整えておくことで防ぐ。
+#   pad : 画像全体を元の解像度のまま中央に置き、上下を黒帯で埋めて正方形にする
+#   crop: 中央を正方形に切り抜く(左右が欠ける。解像度は元の高さまで下がる)
+COVER_FILTERS = {
+    "pad": "pad='max(iw,ih)':'max(iw,ih)':'(ow-iw)/2':'(oh-ih)/2':black",
+    "crop": "crop='min(iw,ih)':'min(iw,ih)'",
+    "none": None,
+}
+COVER_SHAPE_LABELS = {
+    "pad": "正方形・全体表示（黒帯あり）",
+    "crop": "正方形・中央を切り抜き",
+    "none": "加工しない（元の16:9）",
+}
+COVER_SOURCE_LABELS = {
+    "thumbnail": "元のサムネイル",
+    "frame": "切り出し開始位置の映像",
+}
+
+
+def _key_from_label(mapping: dict, label: str, default: str) -> str:
+    for k, v in mapping.items():
+        if v == label:
+            return k
+    return default
 
 # yt-dlp に機械可読な進捗を吐かせるためのテンプレート
 PROGRESS_TEMPLATE = (
@@ -205,7 +244,7 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("YouTube Audio Downloader")
-        self.geometry("660x600")
+        self.geometry("680x720")
         self.resizable(False, False)
 
         self.q: queue.Queue = queue.Queue()
@@ -259,9 +298,16 @@ class App(tk.Tk):
         )
 
         ttk.Label(frm, text="音質(kbps)").grid(row=3, column=0, sticky="w", pady=(10, 0))
-        self.br = tk.StringVar(value=self.cfg["bitrate"])
-        self.br_box = ttk.Combobox(frm, textvariable=self.br, values=BITRATES,
-                                   state="readonly", width=8)
+        saved_br = str(self.cfg["bitrate"])
+        if saved_br == "orig":
+            br_init = BITRATE_ORIG
+        elif saved_br in BITRATE_CHOICES:
+            br_init = saved_br
+        else:
+            br_init = "192"
+        self.br = tk.StringVar(value=br_init)
+        self.br_box = ttk.Combobox(frm, textvariable=self.br, values=BITRATE_CHOICES,
+                                   state="readonly", width=14)
         self.br_box.grid(row=3, column=1, sticky="w", pady=(10, 0))
         ttk.Label(frm, text="出力形式: m4a 固定", foreground="#666").grid(
             row=3, column=2, columnspan=2, sticky="e", pady=(10, 0)
@@ -279,9 +325,24 @@ class App(tk.Tk):
             variable=self.playlist_mode,
         ).grid(row=4, column=2, columnspan=1, sticky="e", pady=(10, 0))
 
+        # --- カバー画像の形 ---
+        cover_frm = ttk.Frame(frm)
+        cover_frm.grid(row=5, column=0, columnspan=4, sticky="w", pady=(8, 0))
+        ttk.Label(cover_frm, text="カバー画像の形:").pack(side="left")
+        shape_key = self.cfg.get("cover_shape", "pad")
+        self.cover_shape = tk.StringVar(
+            value=COVER_SHAPE_LABELS.get(shape_key, COVER_SHAPE_LABELS["pad"])
+        )
+        ttk.Combobox(
+            cover_frm, textvariable=self.cover_shape,
+            values=list(COVER_SHAPE_LABELS.values()), state="readonly", width=26,
+        ).pack(side="left", padx=(6, 0))
+        ttk.Label(cover_frm, text="（スマホで拡大・荒れを防ぐ）",
+                  foreground="#777", font=("", 8)).pack(side="left", padx=(8, 0))
+
         # --- 再生リストの範囲指定 (n曲目 ～ m曲目) ---
         range_frm = ttk.Frame(frm)
-        range_frm.grid(row=5, column=0, columnspan=4, sticky="w", pady=(8, 0))
+        range_frm.grid(row=7, column=0, columnspan=4, sticky="w", pady=(8, 0))
         ttk.Label(range_frm, text="再生リストの範囲:").pack(side="left")
         self.pl_start = tk.StringVar(value="")
         self.pl_end = tk.StringVar(value="")
@@ -297,7 +358,7 @@ class App(tk.Tk):
 
         # --- 時間の切り出し (開始 ～ 終了) ---
         time_frm = ttk.Frame(frm)
-        time_frm.grid(row=6, column=0, columnspan=4, sticky="w", pady=(8, 0))
+        time_frm.grid(row=8, column=0, columnspan=4, sticky="w", pady=(8, 0))
         ttk.Label(time_frm, text="切り出し(任意):").pack(side="left")
         self.sec_start = tk.StringVar(value="")
         self.sec_end = tk.StringVar(value="")
@@ -307,26 +368,44 @@ class App(tk.Tk):
         ttk.Label(time_frm, text="例: 1:30 / 0:02:15 / 90（秒）　空欄＝最初／最後まで",
                   foreground="#777", font=("", 8)).pack(side="left", padx=(8, 0))
 
+        # --- 切り出し時に埋め込む画像 ---
+        src_frm = ttk.Frame(frm)
+        src_frm.grid(row=9, column=0, columnspan=4, sticky="w", pady=(6, 0))
+        ttk.Label(src_frm, text="切り出し時のカバー画像:").pack(side="left")
+        source_key = self.cfg.get("cover_source", "thumbnail")
+        self.cover_source = tk.StringVar(
+            value=COVER_SOURCE_LABELS.get(source_key, COVER_SOURCE_LABELS["thumbnail"])
+        )
+        ttk.Combobox(
+            src_frm, textvariable=self.cover_source,
+            values=list(COVER_SOURCE_LABELS.values()), state="readonly", width=22,
+        ).pack(side="left", padx=(6, 0))
+        ttk.Label(src_frm, text="（切り出しを指定したときだけ有効）",
+                  foreground="#777", font=("", 8)).pack(side="left", padx=(8, 0))
+
         ttk.Label(
             frm,
             text=(
-                "※オフでも、動画IDを含まない再生リストURL（例: .../playlist?list=...）は自動的に全曲取得します。\n"
-                "動画1本のURLに &list=... が付いている場合は、その1本だけを取得します。\n"
+                "※音質: YouTubeの音源は最大でも約128〜160kbpsです。数値を選ぶとその値で再エンコードしますが、\n"
+                "　元以上の音質にはなりません。「元のまま」は再エンコードなしで高速です。\n"
+                "※オフでも、動画IDを含まない再生リストURLは自動的に全曲取得します。動画1本のURLに\n"
+                "　&list=... が付いている場合は、その1本だけを取得します。\n"
                 "※範囲指定は再生リスト取得時のみ有効です。ミックスリストは内容が変わることがあるため範囲で絞れます。\n"
-                "※切り出しは今回追加するすべてのURL（再生リストなら各曲）に同じ時間を適用し、\n"
-                "　ファイル名に [開始-終了] が付きます。範囲・切り出し欄は追加後に自動で空になります。"
+                "※切り出しは今回追加するすべてのURL（再生リストなら各曲）に同じ時間を適用し、ファイル名に\n"
+                "　[開始-終了] が付きます。範囲・切り出し欄は追加後に自動で空になります。\n"
+                "※「開始位置の映像」は曲ごとに映像を取得するため、その分だけ時間がかかります。"
             ),
-            foreground="#777", font=("", 8), wraplength=600, justify="left",
-        ).grid(row=7, column=0, columnspan=4, sticky="w", pady=(6, 0))
+            foreground="#777", font=("", 8), wraplength=620, justify="left",
+        ).grid(row=10, column=0, columnspan=4, sticky="w", pady=(6, 0))
 
         self.bar = ttk.Progressbar(frm, maximum=100)
-        self.bar.grid(row=8, column=0, columnspan=4, sticky="we", pady=(14, 4))
+        self.bar.grid(row=11, column=0, columnspan=4, sticky="we", pady=(14, 4))
 
         self.status = ttk.Label(frm, text="起動中…", anchor="w", foreground="#444")
-        self.status.grid(row=9, column=0, columnspan=4, sticky="we")
+        self.status.grid(row=12, column=0, columnspan=4, sticky="we")
 
         bar = ttk.Frame(frm)
-        bar.grid(row=10, column=0, columnspan=4, sticky="we", pady=(12, 0))
+        bar.grid(row=13, column=0, columnspan=4, sticky="we", pady=(12, 0))
         ttk.Button(bar, text="コンポーネント再取得", command=self._repair).pack(side="left")
         self.cancel_btn = ttk.Button(bar, text="中止", command=self._cancel,
                                      state="disabled")
@@ -388,6 +467,7 @@ class App(tk.Tk):
             "%(playlist_index|)s%(playlist_index&. |)s%(title)s"
             + batch["suffix"] + ".%(ext)s"
         )
+        keep_original = batch["bitrate"] == "orig"
         args = [
             str(runtime.YTDLP),
             # 標準出力の文字コードをUTF-8に固定する(日本語タイトルの文字化け対策)。
@@ -395,15 +475,17 @@ class App(tk.Tk):
             "--ffmpeg-location", str(runtime.BIN_DIR),
             "--paths", str(out),
             "-o", outtmpl,
-            "-f", FORMAT_SELECTOR,
+            "-f", FORMAT_SELECTOR_COPY if keep_original else FORMAT_SELECTOR_REENCODE,
             "-x", "--audio-format", AUDIO_FORMAT,
-            "--audio-quality", f"{self.br.get()}K",
             "--concurrent-fragments", CONCURRENT_FRAGMENTS,
             playlist_flag,
             "--newline", "--no-colors", "--no-warnings",
             "--progress-template", PROGRESS_TEMPLATE,
             "--ignore-errors",
         ]
+        if not keep_original:
+            # 単位(K)を付けない数値で渡す。数値だけなら yt-dlp はキロビット毎秒として扱う。
+            args += ["--audio-quality", batch["bitrate"]]
         # 再生リストの範囲指定 (例: 5曲目～10曲目 → "5:10"、5曲目以降 → "5:"、先頭～10曲目 → "1:10")
         if as_playlist and (batch["pl_start"] or batch["pl_end"]):
             start = batch["pl_start"] or "1"
@@ -414,8 +496,24 @@ class App(tk.Tk):
             s = _fmt_seconds(batch["sec_start"] or 0.0)
             e = "inf" if batch["sec_end"] is None else _fmt_seconds(batch["sec_end"])
             args += ["--download-sections", f"*{s}-{e}"]
-        if self.meta.get():
+        if batch["embed_meta"]:
             args += ["--embed-thumbnail", "--embed-metadata"]
+            flt = COVER_FILTERS.get(batch["cover_shape"])
+            if flt:
+                # サムネイルを正方形に加工する。yt-dlp は元がjpgだと変換を省くため、
+                # 確実に加工が走るよう png へ変換する(PNGは埋め込みにも対応)。
+                # --ppa の値は shlex で分割されるため、フィルタ式は二重引用符で囲む。
+                args += [
+                    "--convert-thumbnails", "png",
+                    "--ppa", f'ThumbnailsConvertor+ffmpeg_o:-vf "{flt}"',
+                ]
+        if batch["use_frame"]:
+            # 完成した音声ファイルのパスと動画URLを、後段(映像フレームの埋め込み)用に受け取る。
+            # --print は静音・シミュレートを暗黙に有効にするため、打ち消しておく。
+            args += [
+                "--print", "after_move:FRAMEINFO %(.{filepath,webpage_url})j",
+                "--no-simulate", "--no-quiet", "--progress",
+            ]
         return args + batch["urls"]
 
     def _start(self):
@@ -463,6 +561,11 @@ class App(tk.Tk):
             e_label = "end" if sec_end is None else _time_label(sec_end)
             suffix = f" [{s_label}-{e_label}]"
 
+        # 画面の設定は、後から変えても待機中の項目に影響しないよう投入時点の値を保持する。
+        cover_shape = _key_from_label(COVER_SHAPE_LABELS, self.cover_shape.get(), "pad")
+        cover_source = _key_from_label(COVER_SOURCE_LABELS, self.cover_source.get(), "thumbnail")
+        has_time = sec_start is not None or sec_end is not None
+
         batch = {
             "urls": urls,
             "as_playlist": as_playlist,
@@ -471,6 +574,11 @@ class App(tk.Tk):
             "sec_start": sec_start,
             "sec_end": sec_end,
             "suffix": suffix,
+            "bitrate": self._bitrate_value(),
+            "embed_meta": bool(self.meta.get()),
+            "cover_shape": cover_shape,
+            # 開始位置の映像を使えるのは、切り出し指定があり、カバー埋め込みが有効なときだけ。
+            "use_frame": (cover_source == "frame" and has_time and bool(self.meta.get())),
         }
 
         # ダウンロード中でも次々に追加できるよう、キューに積むだけにする。
@@ -506,11 +614,18 @@ class App(tk.Tk):
         self.worker_running = False
         self.q.put(("queue_empty", None))
 
+    def _bitrate_value(self) -> str:
+        """コンボボックスの表示値を内部値に変換する('orig' または '128' 等)。"""
+        v = self.br.get()
+        return "orig" if v == BITRATE_ORIG else v
+
     def _save_settings(self):
         self.cfg.update({
             "output_dir": self.out_var.get(),
-            "bitrate": self.br.get(),
+            "bitrate": self._bitrate_value(),
             "embed_metadata": bool(self.meta.get()),
+            "cover_shape": _key_from_label(COVER_SHAPE_LABELS, self.cover_shape.get(), "pad"),
+            "cover_source": _key_from_label(COVER_SOURCE_LABELS, self.cover_source.get(), "thumbnail"),
         })
         runtime.save_config(self.cfg)
 
@@ -520,28 +635,43 @@ class App(tk.Tk):
             runtime.kill_process_tree(self.proc)
         self.destroy()
 
+    def _popen(self, args: list[str]) -> subprocess.Popen:
+        """子プロセスを起動する(中止ボタンで止められるよう self.proc に保持する)。"""
+        # 日本語Windowsでは、パイプ経由の子プロセスの標準出力が既定で
+        # cp932 になり、こちらがUTF-8として読むと文字化けする。
+        # 環境変数でも UTF-8 を強制する(--encoding との二重の対策)。
+        env = os.environ.copy()
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        p = subprocess.Popen(
+            args,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, encoding="utf-8", errors="replace",
+            bufsize=1, env=env, **runtime.no_window_kwargs(),
+            **runtime.process_group_kwargs(),
+        )
+        self.proc = p
+        return p
+
     def _run_one(self, batch: dict):
+        frame_jobs: list[dict] = []
         try:
-            # 日本語Windowsでは、パイプ経由の子プロセスの標準出力が既定で
-            # cp932 になり、こちらがUTF-8として読むと文字化けする。
-            # 環境変数でも UTF-8 を強制する(--encoding との二重の対策)。
-            env = os.environ.copy()
-            env["PYTHONUTF8"] = "1"
-            env["PYTHONIOENCODING"] = "utf-8"
-            self.proc = subprocess.Popen(
-                self._args(batch),
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, encoding="utf-8", errors="replace",
-                bufsize=1, env=env, **runtime.no_window_kwargs(),
-                **runtime.process_group_kwargs(),
-            )
-            for line in self.proc.stdout:
-                self._handle_line(ANSI_RE.sub("", line.strip()))
-            code = self.proc.wait()
+            p = self._popen(self._args(batch))
+            for line in p.stdout:
+                self._handle_line(ANSI_RE.sub("", line.strip()), frame_jobs)
+            code = p.wait()
+
+            frame_failed = 0
+            if frame_jobs and not self.cancelled:
+                frame_failed = self._make_frame_covers(frame_jobs, batch)
+
             if self.cancelled:
                 self.q.put(("item_done", "中止しました", False))
             elif code == 0:
-                self.q.put(("item_done", "完了しました", True))
+                msg = "完了しました"
+                if frame_failed:
+                    msg += f"（{frame_failed}件は映像を取得できず、元のサムネイルのままです）"
+                self.q.put(("item_done", msg, True))
             else:
                 self.q.put(("item_done", f"一部または全部が失敗しました（コード {code}）", False))
         except Exception as e:
@@ -549,7 +679,101 @@ class App(tk.Tk):
         finally:
             self.proc = None
 
-    def _handle_line(self, line: str):
+    # ---------- 切り出し開始位置の映像をカバー画像にする ----------
+    def _make_frame_covers(self, frame_jobs: list[dict], batch: dict) -> int:
+        """完成した各音声ファイルのカバー画像を、切り出し開始位置の映像に差し替える。
+
+        失敗した件数を返す。失敗しても音声ファイルは元のサムネイル付きのまま残る。
+        """
+        flt = COVER_FILTERS.get(batch["cover_shape"])
+        start = batch["sec_start"] or 0.0
+        failed = 0
+        total = len(frame_jobs)
+        for i, job in enumerate(frame_jobs, 1):
+            if self.cancelled:
+                break
+            self.q.put(("status", f"カバー画像を作成しています…（{i}/{total}）"))
+            try:
+                ok = self._embed_frame_cover(job, start, flt)
+            except Exception:
+                ok = False
+            if not ok and not self.cancelled:
+                failed += 1
+        return failed
+
+    def _embed_frame_cover(self, job: dict, start: float, flt: str | None) -> bool:
+        audio = Path(job["filepath"])
+        url = job["webpage_url"]
+        if not audio.is_file() or not url:
+            return False
+
+        with tempfile.TemporaryDirectory(dir=runtime.app_dir()) as td:
+            td = Path(td)
+
+            # 1) 開始位置から2秒だけ映像を取得する。
+            #    認証や接続の細部を yt-dlp 自身に任せるため、動画URLの直接取得ではなく
+            #    yt-dlp の区間ダウンロードを使う。--force-keyframes-at-cuts により、
+            #    直前のキーフレームではなく指定した時刻ちょうどから始まる。
+            p = self._popen([
+                str(runtime.YTDLP),
+                "--encoding", "utf-8",
+                "--ffmpeg-location", str(runtime.BIN_DIR),
+                "--no-playlist",
+                "-f", VIDEO_FORMAT_SELECTOR,
+                "--download-sections", f"*{_fmt_seconds(start)}-{_fmt_seconds(start + 2)}",
+                "--force-keyframes-at-cuts",
+                "-o", str(td / "clip.%(ext)s"),
+                "--newline", "--no-colors", "--no-warnings",
+                url,
+            ])
+            for _ in p.stdout:  # パイプが詰まらないよう読み捨てる
+                pass
+            p.wait()
+            if self.cancelled:
+                return False
+            clips = [f for f in td.glob("clip.*") if f.suffix not in (".part", ".ytdl")]
+            if not clips:
+                return False
+
+            # 2) 先頭の1コマを、選んだ形(全体表示/切り抜き)に整えて画像にする。
+            cover = td / "cover.jpg"
+            cmd = [str(runtime.FFMPEG), "-v", "error", "-y", "-i", str(clips[0]), "-frames:v", "1"]
+            if flt:
+                cmd += ["-vf", flt]
+            cmd += ["-q:v", "2", str(cover)]
+            r = subprocess.run(cmd, capture_output=True, timeout=120, **runtime.no_window_kwargs())
+            if r.returncode != 0 or not cover.is_file():
+                return False
+
+            # 3) 既存のカバー(元のサムネイル)を外して、この画像に差し替える。
+            #    -map 0:a で音声だけを引き継ぎ、曲情報(タグ)は -map_metadata 0 で保持する。
+            out_tmp = audio.with_name(audio.stem + ".covertmp.m4a")
+            cmd = [
+                str(runtime.FFMPEG), "-v", "error", "-y",
+                "-i", str(audio), "-i", str(cover),
+                "-map", "0:a", "-map", "1:v", "-c", "copy",
+                "-map_metadata", "0",
+                "-disposition:v:0", "attached_pic",
+                str(out_tmp),
+            ]
+            r = subprocess.run(cmd, capture_output=True, timeout=120, **runtime.no_window_kwargs())
+            if r.returncode != 0 or not out_tmp.is_file():
+                out_tmp.unlink(missing_ok=True)
+                return False
+            os.replace(out_tmp, audio)  # 同じフォルダ内なので確実に置き換えられる
+            return True
+
+    def _handle_line(self, line: str, frame_jobs: list[dict] | None = None):
+        if line.startswith("FRAMEINFO "):
+            # 完成した音声ファイルのパスと動画URL(JSON)。後段のカバー差し替えで使う。
+            if frame_jobs is not None:
+                try:
+                    info = json.loads(line[len("FRAMEINFO "):])
+                    if info.get("filepath") and info.get("webpage_url"):
+                        frame_jobs.append(info)
+                except ValueError:
+                    pass
+            return
         if PROG_RE.match(line):
             parts = line.split("|")
             if len(parts) >= 5:
