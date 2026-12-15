@@ -88,6 +88,8 @@ DEFAULT_CONFIG = {
     "cover_shape": "pad",
     # 切り出し時に埋め込む画像: thumbnail(元のサムネイル) / frame(開始位置の映像)
     "cover_source": "thumbnail",
+    # ログインが必要な動画向けに読み込むブラウザのCookie: none / firefox / chrome / edge
+    "cookies_browser": "none",
 }
 
 
