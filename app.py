@@ -64,6 +64,15 @@ COVER_SOURCE_LABELS = {
 }
 
 
+# ニコニコ動画など、ログインが必要な動画向け。ブラウザのCookieを yt-dlp に読み込ませる。
+COOKIE_LABELS = {
+    "none": "使用しない",
+    "firefox": "Firefox",
+    "chrome": "Chrome",
+    "edge": "Edge",
+}
+
+
 def _key_from_label(mapping: dict, label: str, default: str) -> str:
     for k, v in mapping.items():
         if v == label:
@@ -168,6 +177,85 @@ def _strip_playlist_params(url: str) -> str:
         return url
 
 
+def _url_host(url: str) -> str:
+    try:
+        host = urlparse(url).netloc.lower()
+    except Exception:
+        return ""
+    return host[4:] if host.startswith("www.") else host
+
+
+def _is_youtube(url: str) -> bool:
+    h = _url_host(url)
+    return h == "youtu.be" or h == "youtube.com" or h.endswith(".youtube.com") \
+        or h.endswith("youtube-nocookie.com")
+
+
+def _is_niconico(url: str) -> bool:
+    h = _url_host(url)
+    return h == "nico.ms" or h == "nicovideo.jp" or h.endswith(".nicovideo.jp")
+
+
+# ニコニコ動画の「複数の動画をまとめて指す」URLのパス。
+#   マイリスト / シリーズ / ユーザーの投稿動画 / タグ / 検索
+_NICO_PLAYLIST_RE = re.compile(
+    r"^/(?:user/\d+(?:/(?:video|mylist|series)\b.*)?/?$"
+    r"|(?:user/\d+/)?(?:my/)?mylist/"
+    r"|(?:user/\d+/)?series/"
+    r"|tag/|search/)"
+)
+_NICO_ID_RE = re.compile(r"^/((?:[a-z]{2})?\d+)/?$")
+
+
+def _normalize_niconico(url: str) -> str:
+    """短縮URL(nico.ms/sm9 など)を通常のURLに揃える。"""
+    if _url_host(url) != "nico.ms":
+        return url
+    p = urlparse(url)
+    m = _NICO_ID_RE.match(p.path)
+    path = f"/watch/{m.group(1)}" if m else p.path
+    return urlunparse(("https", "www.nicovideo.jp", path, "", "", ""))
+
+
+def _classify_url(url: str, playlist_mode: bool) -> tuple[str, bool]:
+    """URLごとに、yt-dlp に渡すURLと「再生リストとして扱うか」を決める。
+
+    YouTube:
+      - 動画IDを含まない再生リストURLは、常に再生リストとして扱う。
+      - 動画IDに &list=... が付いている場合は、「再生リストとして扱う」がオンのときだけ
+        リストとして扱い、オフなら list 等を取り除いて動画1本だけにする。
+    ニコニコ動画:
+      - マイリスト・シリーズ・ユーザーの投稿動画・タグ・検索は再生リストとして扱う。
+      - watch ページは常に動画1本。
+    その他のサイト:
+      - 「再生リストとして扱う」のチェックに従う。
+    """
+    if _is_youtube(url):
+        if not _has_explicit_video_id(url):
+            return url, True
+        try:
+            has_list = "list" in parse_qs(urlparse(url).query)
+        except Exception:
+            has_list = False
+        if playlist_mode and has_list:
+            return url, True
+        return _strip_playlist_params(url), False
+    if _is_niconico(url):
+        url = _normalize_niconico(url)
+        return url, bool(_NICO_PLAYLIST_RE.match(urlparse(url).path))
+    return url, playlist_mode
+
+
+def _source_is_aac(acodec: str | None, url: str) -> bool:
+    """元の音声が AAC 系か。AAC を m4a にするときは再エンコードされず、コピーされる。"""
+    a = (acodec or "").lower()
+    if a.startswith(("mp4a", "aac")):
+        return True
+    if a in ("", "none", "unknown"):
+        return not _is_youtube(url)  # 不明な場合、YouTube以外はAAC配信が大半
+    return False
+
+
 # ==========================================================================
 # 初回セットアップ画面
 # ==========================================================================
@@ -244,7 +332,7 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("YouTube Audio Downloader")
-        self.geometry("680x720")
+        self.geometry("700x780")
         self.resizable(False, False)
 
         self.q: queue.Queue = queue.Queue()
@@ -282,7 +370,7 @@ class App(tk.Tk):
         frm = ttk.Frame(self)
         frm.pack(fill="both", expand=True, padx=14, pady=12)
 
-        ttk.Label(frm, text="URL（動画 / 再生リスト、1行に1つ）").grid(
+        ttk.Label(frm, text="URL（YouTube・ニコニコ動画など。再生リストも可、1行に1つ）").grid(
             row=0, column=0, columnspan=4, sticky="w"
         )
         self.urls = tk.Text(frm, height=6, width=72)
@@ -340,6 +428,21 @@ class App(tk.Tk):
         ttk.Label(cover_frm, text="（スマホで拡大・荒れを防ぐ）",
                   foreground="#777", font=("", 8)).pack(side="left", padx=(8, 0))
 
+        # --- ログイン情報(ブラウザのCookie) ---
+        cookie_frm = ttk.Frame(frm)
+        cookie_frm.grid(row=6, column=0, columnspan=4, sticky="w", pady=(6, 0))
+        ttk.Label(cookie_frm, text="ログイン情報:").pack(side="left")
+        cookie_key = self.cfg.get("cookies_browser", "none")
+        self.cookie_browser = tk.StringVar(
+            value=COOKIE_LABELS.get(cookie_key, COOKIE_LABELS["none"])
+        )
+        ttk.Combobox(
+            cookie_frm, textvariable=self.cookie_browser,
+            values=list(COOKIE_LABELS.values()), state="readonly", width=12,
+        ).pack(side="left", padx=(6, 0))
+        ttk.Label(cookie_frm, text="（ログインが必要な動画向け。そのブラウザでログイン済みであること）",
+                  foreground="#777", font=("", 8)).pack(side="left", padx=(8, 0))
+
         # --- 再生リストの範囲指定 (n曲目 ～ m曲目) ---
         range_frm = ttk.Frame(frm)
         range_frm.grid(row=7, column=0, columnspan=4, sticky="w", pady=(8, 0))
@@ -393,7 +496,10 @@ class App(tk.Tk):
                 "※範囲指定は再生リスト取得時のみ有効です。ミックスリストは内容が変わることがあるため範囲で絞れます。\n"
                 "※切り出しは今回追加するすべてのURL（再生リストなら各曲）に同じ時間を適用し、ファイル名に\n"
                 "　[開始-終了] が付きます。範囲・切り出し欄は追加後に自動で空になります。\n"
-                "※「開始位置の映像」は曲ごとに映像を取得するため、その分だけ時間がかかります。"
+                "※「開始位置の映像」は曲ごとに映像を取得するため、その分だけ時間がかかります。\n"
+                "※ニコニコ動画は、動画・マイリスト・シリーズ・ユーザーの投稿動画のURLに対応しています。\n"
+                "　ログインが必要な動画は、ログイン済みのブラウザを「ログイン情報」で選んでください\n"
+                "　（Chrome/Edgeは環境によって読み込めないことがあり、その場合はFirefoxが確実です）。"
             ),
             foreground="#777", font=("", 8), wraplength=620, justify="left",
         ).grid(row=10, column=0, columnspan=4, sticky="w", pady=(6, 0))
@@ -430,28 +536,23 @@ class App(tk.Tk):
         self.wait_window(win)
 
     # ---------- URL の前処理 ----------
-    def _prepare_urls(self, raw_urls: list[str]) -> tuple[list[str], bool]:
-        """チェックボックスの状態とURLの種類に応じて、実際に渡すURLと
-        再生リストとして扱うかどうかを決める。
+    def _prepare_urls(self, raw_urls: list[str]) -> list[tuple[list[str], bool]]:
+        """URLを種類ごとに分け、(URL一覧, 再生リストとして扱うか) のグループにする。
 
-        - チェックがオンなら全URLをそのまま渡し、再生リスト展開を有効にする。
-        - チェックがオフでも、動画IDを含まない純粋な再生リストURLは
-          単体動画に変換しようがないため、そのURLに限り再生リストとして扱う。
-        - チェックがオフで動画IDがあるURL(ミックスリスト内の動画を含む)は、
-          list/index パラメータを取り除いて確実に単体動画として扱う。
+        1つの yt-dlp 実行には「再生リストとして扱う/扱わない」のどちらか一方しか
+        指定できないため、単体動画と再生リストは別々の実行に分ける。
         """
-        if self.playlist_mode.get():
-            return raw_urls, True
-
-        prepared = []
-        force_playlist = False
+        singles: list[str] = []
+        playlists: list[str] = []
         for u in raw_urls:
-            if _has_explicit_video_id(u):
-                prepared.append(_strip_playlist_params(u))
-            else:
-                prepared.append(u)
-                force_playlist = True
-        return prepared, force_playlist
+            new_url, is_playlist = _classify_url(u, bool(self.playlist_mode.get()))
+            (playlists if is_playlist else singles).append(new_url)
+        groups: list[tuple[list[str], bool]] = []
+        if singles:
+            groups.append((singles, False))
+        if playlists:
+            groups.append((playlists, True))
+        return groups
 
     # ---------- 実行 ----------
     def _args(self, batch: dict) -> list[str]:
@@ -507,13 +608,14 @@ class App(tk.Tk):
                     "--convert-thumbnails", "png",
                     "--ppa", f'ThumbnailsConvertor+ffmpeg_o:-vf "{flt}"',
                 ]
-        if batch["use_frame"]:
-            # 完成した音声ファイルのパスと動画URLを、後段(映像フレームの埋め込み)用に受け取る。
+        if batch["need_paths"]:
+            # 完成した音声ファイルのパス・動画URL・元の音声コーデックを受け取る(後処理用)。
             # --print は静音・シミュレートを暗黙に有効にするため、打ち消しておく。
             args += [
-                "--print", "after_move:FRAMEINFO %(.{filepath,webpage_url})j",
+                "--print", "after_move:FILEINFO %(.{filepath,webpage_url,acodec})j",
                 "--no-simulate", "--no-quiet", "--progress",
             ]
+        args += self._cookie_args(batch)
         return args + batch["urls"]
 
     def _start(self):
@@ -553,7 +655,7 @@ class App(tk.Tk):
         os.makedirs(self.out_var.get(), exist_ok=True)
         self._save_settings()
 
-        urls, as_playlist = self._prepare_urls(raw_urls)
+        groups = self._prepare_urls(raw_urls)
 
         suffix = ""
         if sec_start is not None or sec_end is not None:
@@ -566,9 +668,10 @@ class App(tk.Tk):
         cover_source = _key_from_label(COVER_SOURCE_LABELS, self.cover_source.get(), "thumbnail")
         has_time = sec_start is not None or sec_end is not None
 
-        batch = {
-            "urls": urls,
-            "as_playlist": as_playlist,
+        cookies = _key_from_label(COOKIE_LABELS, self.cookie_browser.get(), "none")
+        numeric = self._bitrate_value() != "orig"
+
+        common = {
             "pl_start": pl_start,
             "pl_end": pl_end,
             "sec_start": sec_start,
@@ -579,11 +682,23 @@ class App(tk.Tk):
             "cover_shape": cover_shape,
             # 開始位置の映像を使えるのは、切り出し指定があり、カバー埋め込みが有効なときだけ。
             "use_frame": (cover_source == "frame" and has_time and bool(self.meta.get())),
+            "cookies": cookies,
         }
 
         # ダウンロード中でも次々に追加できるよう、キューに積むだけにする。
         # 実際の処理はワーカースレッドが順番に取り出して行う。
-        self.batch_queue.put(batch)
+        for urls, as_playlist in groups:
+            batch = dict(common)
+            batch["urls"] = urls
+            batch["as_playlist"] = as_playlist
+            # 完成したファイルのパスが必要になる場合(後処理で使う):
+            #  - 時間を切り出したとき(ファイルの長さ情報を実データに合わせ直す)
+            #  - 数値の音質を選び、YouTube以外のURLを含むとき
+            #    (元がAAC(ニコニコ動画など)だと、そのままコピーされて音質指定が効かないため)
+            batch["need_paths"] = has_time or (
+                numeric and any(not _is_youtube(u) for u in urls)
+            )
+            self.batch_queue.put(batch)
         self.urls.delete("1.0", "end")  # 投入済みなのですぐに欄をクリアする
         # 範囲・切り出しは「今回のURLだけ」に効かせたいので、次の入力に
         # 意図せず引き継がれて全編ダウンロードのつもりが切り出しになる事故を防ぐ。
@@ -626,6 +741,7 @@ class App(tk.Tk):
             "embed_metadata": bool(self.meta.get()),
             "cover_shape": _key_from_label(COVER_SHAPE_LABELS, self.cover_shape.get(), "pad"),
             "cover_source": _key_from_label(COVER_SOURCE_LABELS, self.cover_source.get(), "thumbnail"),
+            "cookies_browser": _key_from_label(COOKIE_LABELS, self.cookie_browser.get(), "none"),
         })
         runtime.save_config(self.cfg)
 
@@ -654,21 +770,27 @@ class App(tk.Tk):
         return p
 
     def _run_one(self, batch: dict):
-        frame_jobs: list[dict] = []
+        done_files: list[dict] = []
         try:
             p = self._popen(self._args(batch))
             for line in p.stdout:
-                self._handle_line(ANSI_RE.sub("", line.strip()), frame_jobs)
+                self._handle_line(ANSI_RE.sub("", line.strip()), done_files)
             code = p.wait()
 
+            fix_failed = 0
             frame_failed = 0
-            if frame_jobs and not self.cancelled:
-                frame_failed = self._make_frame_covers(frame_jobs, batch)
+            if done_files and not self.cancelled:
+                # 先に長さ情報・音質を整え、そのあとでカバー画像を差し替える。
+                fix_failed = self._finalize_files(done_files, batch)
+                if batch["use_frame"] and not self.cancelled:
+                    frame_failed = self._make_frame_covers(done_files, batch)
 
             if self.cancelled:
                 self.q.put(("item_done", "中止しました", False))
             elif code == 0:
                 msg = "完了しました"
+                if fix_failed:
+                    msg += f"（{fix_failed}件は長さ・音質の補正に失敗しました）"
                 if frame_failed:
                     msg += f"（{frame_failed}件は映像を取得できず、元のサムネイルのままです）"
                 self.q.put(("item_done", msg, True))
@@ -679,6 +801,65 @@ class App(tk.Tk):
         finally:
             self.proc = None
 
+    def _cookie_args(self, batch: dict) -> list[str]:
+        key = batch.get("cookies", "none")
+        return ["--cookies-from-browser", key] if key and key != "none" else []
+
+    # ---------- 完成したファイルの後処理 ----------
+    def _finalize_files(self, done_files: list[dict], batch: dict) -> int:
+        """完成した各ファイルを ffmpeg で作り直す。失敗した件数を返す。
+
+        1) 時間を切り出したファイルは、中身は切り出した部分だけなのに、ヘッダ(長さ・
+           編集リスト)に元動画の長さが残ることがある。プレーヤーはヘッダを見るため、
+           長さが元動画のままに表示され、ビットレート(=サイズ÷長さ)も異常な値になる。
+           コピーし直して、ヘッダを実データから作り直す。音声は無劣化のまま。
+        2) 数値の音質を選んだのに元がAACだった場合(ニコニコ動画など)は、yt-dlp が
+           再エンコードせずコピーするだけで指定が反映されない。ここで指定の
+           ビットレートへ再エンコードする。
+        """
+        numeric = batch["bitrate"] != "orig"
+        has_time = batch["sec_start"] is not None or batch["sec_end"] is not None
+        failed = 0
+        total = len(done_files)
+        for i, job in enumerate(done_files, 1):
+            if self.cancelled:
+                break
+            url = job.get("webpage_url") or ""
+            kbps = None
+            if numeric and _source_is_aac(job.get("acodec"), url):
+                kbps = batch["bitrate"]
+            if not has_time and kbps is None:
+                continue
+            self.q.put(("status", f"ファイルを整えています…（{i}/{total}）"))
+            try:
+                ok = self._finalize_audio(Path(job["filepath"]), kbps)
+            except Exception:
+                ok = False
+            if not ok and not self.cancelled:
+                failed += 1
+        return failed
+
+    def _finalize_audio(self, path: Path, reencode_kbps: str | None) -> bool:
+        """m4a を作り直して置き換える。カバー画像・曲情報(タグ)は引き継ぐ。"""
+        if not path.is_file():
+            return False
+        out_tmp = path.with_name(path.stem + ".fixtmp.m4a")
+        cmd = [str(runtime.FFMPEG), "-v", "error", "-y", "-i", str(path), "-map", "0"]
+        if reencode_kbps:
+            cmd += ["-c:v", "copy", "-c:a", "aac", "-b:a", f"{reencode_kbps}k"]
+        else:
+            cmd += ["-c", "copy"]
+        cmd += ["-map_metadata", "0", "-movflags", "+faststart", str(out_tmp)]
+        p = self._popen(cmd)  # 中止ボタンで止められるよう、他の処理と同じ方法で起動する
+        for _ in p.stdout:
+            pass
+        code = p.wait()
+        if code != 0 or not out_tmp.is_file():
+            out_tmp.unlink(missing_ok=True)
+            return False
+        os.replace(out_tmp, path)  # 同じフォルダ内なので確実に置き換えられる
+        return True
+
     # ---------- 切り出し開始位置の映像をカバー画像にする ----------
     def _make_frame_covers(self, frame_jobs: list[dict], batch: dict) -> int:
         """完成した各音声ファイルのカバー画像を、切り出し開始位置の映像に差し替える。
@@ -687,6 +868,7 @@ class App(tk.Tk):
         """
         flt = COVER_FILTERS.get(batch["cover_shape"])
         start = batch["sec_start"] or 0.0
+        cookie_args = self._cookie_args(batch)
         failed = 0
         total = len(frame_jobs)
         for i, job in enumerate(frame_jobs, 1):
@@ -694,16 +876,17 @@ class App(tk.Tk):
                 break
             self.q.put(("status", f"カバー画像を作成しています…（{i}/{total}）"))
             try:
-                ok = self._embed_frame_cover(job, start, flt)
+                ok = self._embed_frame_cover(job, start, flt, cookie_args)
             except Exception:
                 ok = False
             if not ok and not self.cancelled:
                 failed += 1
         return failed
 
-    def _embed_frame_cover(self, job: dict, start: float, flt: str | None) -> bool:
+    def _embed_frame_cover(self, job: dict, start: float, flt: str | None,
+                           cookie_args: list[str] | None = None) -> bool:
         audio = Path(job["filepath"])
-        url = job["webpage_url"]
+        url = job.get("webpage_url")
         if not audio.is_file() or not url:
             return False
 
@@ -724,6 +907,7 @@ class App(tk.Tk):
                 "--force-keyframes-at-cuts",
                 "-o", str(td / "clip.%(ext)s"),
                 "--newline", "--no-colors", "--no-warnings",
+                *(cookie_args or []),
                 url,
             ])
             for _ in p.stdout:  # パイプが詰まらないよう読み捨てる
@@ -763,14 +947,14 @@ class App(tk.Tk):
             os.replace(out_tmp, audio)  # 同じフォルダ内なので確実に置き換えられる
             return True
 
-    def _handle_line(self, line: str, frame_jobs: list[dict] | None = None):
-        if line.startswith("FRAMEINFO "):
-            # 完成した音声ファイルのパスと動画URL(JSON)。後段のカバー差し替えで使う。
-            if frame_jobs is not None:
+    def _handle_line(self, line: str, done_files: list[dict] | None = None):
+        if line.startswith("FILEINFO "):
+            # 完成した音声ファイルのパス・動画URL・元の音声コーデック(JSON)。後処理で使う。
+            if done_files is not None:
                 try:
-                    info = json.loads(line[len("FRAMEINFO "):])
-                    if info.get("filepath") and info.get("webpage_url"):
-                        frame_jobs.append(info)
+                    info = json.loads(line[len("FILEINFO "):])
+                    if info.get("filepath"):
+                        done_files.append(info)
                 except ValueError:
                     pass
             return
